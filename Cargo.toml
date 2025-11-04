@@ -1,0 +1,56 @@
+[package]
+name = "AltWave"
+version = "0.0.1"
+edition = "2021"
+description = "A high-performance Windows application that plays sound effects through hotkeys. Perfect for gaming, streaming, or virtual audio routing scenarios."
+authors = ["Mew"]
+license = "MIT"
+repository = "https://github.com/mewisme/alt-wave"
+readme = "README.md"
+keywords = [
+  "audio",
+  "hotkey",
+  "sound-effects",
+  "windows",
+  "streaming",
+  "virtual-audio",
+]
+categories = ["multimedia::audio", "command-line-utilities"]
+build = "build.rs"
+
+[[bin]]
+name = "AltWave"
+path = "src/main.rs"
+windows_subsystem = "windows"
+
+[dependencies]
+anyhow = "1.0"
+cpal = "0.15"
+colored = "2.1"
+ctrlc = "3.4"
+rodio = "0.19"
+trayicon = { version = "0.2.0", default-features = false }
+
+[dependencies.windows]
+version = "0.58"
+features = [
+  "Win32_UI_Input_KeyboardAndMouse",
+  "Win32_UI_WindowsAndMessaging",
+  "Win32_System_Threading",
+  "Win32_System_Diagnostics_Debug",
+  "Win32_Foundation",
+  "Win32_Security",
+]
+
+[target.'cfg(windows)'.build-dependencies]
+winres = "0.1.12"
+
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true
+
+[profile.dev]
+opt-level = 1

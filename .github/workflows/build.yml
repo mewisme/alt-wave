@@ -1,0 +1,386 @@
+name: Build and Package
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  check-version:
+    name: Check Version and Create Tag
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.get-version.outputs.version }}
+      tag_exists: ${{ steps.check-tag.outputs.tag_exists }}
+      should_release: ${{ steps.check-release.outputs.should_release }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Install dependencies
+        run: sudo apt-get update && sudo apt-get install -y jq
+
+      - name: Get version from Cargo.toml
+        id: get-version
+        run: |
+          VERSION=$(grep '^version = ' Cargo.toml | head -n 1 | sed 's/version = "\(.*\)"/\1/')
+          echo "version=$VERSION" >> $GITHUB_OUTPUT
+          echo "Detected version: $VERSION"
+
+      - name: Check if tag exists
+        id: check-tag
+        run: |
+          VERSION="${{ steps.get-version.outputs.version }}"
+          if git ls-remote --tags origin | grep -q "refs/tags/v$VERSION"; then
+            echo "tag_exists=true" >> $GITHUB_OUTPUT
+          else
+            echo "tag_exists=false" >> $GITHUB_OUTPUT
+          fi
+
+      - name: Check if release exists
+        id: check-release
+        run: |
+          VERSION="${{ steps.get-version.outputs.version }}"
+          RELEASE_EXISTS=$(curl -s -o /dev/null -w "%{http_code}" https://api.github.com/repos/${{ github.repository }}/releases/tags/v$VERSION)
+          echo "should_release=true" >> $GITHUB_OUTPUT
+          if [[ "$RELEASE_EXISTS" == "200" ]]; then
+            RELEASE_ID=$(curl -s https://api.github.com/repos/${{ github.repository }}/releases/tags/v$VERSION | jq -r .id)
+            if [[ "$RELEASE_ID" != "null" ]]; then
+              curl -s -X DELETE -H "Authorization: token ${{ secrets.GITHUB_TOKEN }}" \
+                https://api.github.com/repos/${{ github.repository }}/releases/$RELEASE_ID
+            fi
+          fi
+
+      - name: Create and push tag
+        if: steps.check-tag.outputs.tag_exists == 'false'
+        run: |
+          VERSION="${{ steps.get-version.outputs.version }}"
+          git config user.name "GitHub Actions"
+          git config user.email "actions@github.com"
+          git tag -a "v$VERSION" -m "Release v$VERSION"
+          git push origin "v$VERSION"
+
+  build:
+    name: Build ${{ matrix.os }}
+    needs: check-version
+    if: ${{ needs.check-version.outputs.should_release == 'true' || startsWith(github.ref, 'refs/tags/') }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-latest
+            target: x86_64-pc-windows-msvc
+            artifact_name: AltWave-windows-x86_64
+            binary_path: target/x86_64-pc-windows-msvc/release/AltWave.exe
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - name: Cache Rust dependencies
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: ${{ runner.os }}-cargo-${{ hashFiles('**/Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-cargo-
+
+      - name: Build binary
+        run: cargo build --release --target ${{ matrix.target }}
+        env:
+          RUSTFLAGS: "-C target-cpu=x86-64 -C opt-level=3"
+
+      - name: Test binary can execute
+        run: |
+          $binary = "${{ matrix.binary_path }}"
+          if (Test-Path $binary) {
+            Write-Host "Binary exists at: $binary"
+            $fileInfo = Get-Item $binary
+            Write-Host "File size: $($fileInfo.Length) bytes"
+            Write-Host "Created: $($fileInfo.CreationTime)"
+            
+            # Try to get file version info
+            try {
+              $versionInfo = [System.Diagnostics.FileVersionInfo]::GetVersionInfo($binary)
+              Write-Host "File version: $($versionInfo.FileVersion)"
+              Write-Host "Product version: $($versionInfo.ProductVersion)"
+            } catch {
+              Write-Host "Could not get version info"
+            }
+            
+            # Check if it's a valid PE file
+            $header = [System.IO.File]::ReadAllBytes($binary)[0..1]
+            if ($header[0] -eq 0x4D -and $header[1] -eq 0x5A) {
+              Write-Host "✅ Valid PE executable (MZ header found)"
+            } else {
+              Write-Host "❌ Invalid PE executable"
+              exit 1
+            }
+          } else {
+            Write-Host "❌ Binary not found"
+            exit 1
+          }
+        shell: pwsh
+
+      - name: Display binary size
+        run: |
+          if [ -f "${{ matrix.binary_path }}" ]; then
+            ls -lh "${{ matrix.binary_path }}"
+            echo "Binary size: $(du -h "${{ matrix.binary_path }}" | cut -f1)"
+          else
+            echo "Error: Binary not found at ${{ matrix.binary_path }}"
+            exit 1
+          fi
+        shell: bash
+
+      - name: Verify binary architecture
+        run: |
+          $binary = "${{ matrix.binary_path }}"
+          Write-Host "Verifying binary architecture..."
+
+          # Read PE header
+          $bytes = [System.IO.File]::ReadAllBytes($binary)
+
+          # Check if x64
+          $peOffset = [BitConverter]::ToInt32($bytes, 0x3C)
+          $machine = [BitConverter]::ToUInt16($bytes, $peOffset + 4)
+
+          if ($machine -eq 0x8664) {
+            Write-Host "✅ Binary is x64 (AMD64)"
+          } elseif ($machine -eq 0x014C) {
+            Write-Host "⚠️ Binary is x86 (i386)"
+          } else {
+            Write-Host "❓ Unknown architecture: 0x$($machine.ToString('X4'))"
+          }
+
+          Write-Host "`nBinary info:"
+          Write-Host "- Size: $([Math]::Round($bytes.Length / 1MB, 2)) MB"
+          Write-Host "- Path: $binary"
+        shell: pwsh
+
+      - name: Build debug version for troubleshooting
+        run: |
+          # Temporarily remove windows subsystem for debug build
+          $mainFile = "src/main.rs"
+          $content = Get-Content $mainFile -Raw
+          $content = $content -replace '#!\[windows_subsystem = "windows"\]', '// #![windows_subsystem = "windows"]'
+          Set-Content $mainFile $content
+
+          cargo build --target ${{ matrix.target }}
+
+          # Restore original
+          git checkout $mainFile
+
+          # Verify debug binary exists
+          $debugPath = "target/${{ matrix.target }}/debug/AltWave.exe"
+          if (Test-Path $debugPath) {
+            Write-Host "✅ Debug binary built successfully"
+            $fileInfo = Get-Item $debugPath
+            Write-Host "Debug binary size: $([Math]::Round($fileInfo.Length / 1MB, 2)) MB"
+          } else {
+            Write-Host "❌ Debug binary not found"
+            exit 1
+          }
+        shell: pwsh
+
+      - name: Upload release binary
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.artifact_name }}
+          path: ${{ matrix.binary_path }}
+
+      - name: Upload debug binary
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.artifact_name }}-debug
+          path: target/${{ matrix.target }}/debug/AltWave.exe
+
+  release:
+    name: Create Release
+    needs: [check-version, build]
+    if: ${{ needs.check-version.outputs.should_release == 'true' || startsWith(github.ref, 'refs/tags/') }}
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Get commit info
+        id: commit-info
+        run: |
+          if [[ "${{ startsWith(github.ref, 'refs/tags/') }}" == "true" ]]; then
+            TAG_COMMIT=$(git rev-list -n 1 ${{ github.ref_name }})
+            COMMIT_MSG=$(git log -1 --pretty=%s $TAG_COMMIT)
+            COMMIT_DESC=$(git log -1 --pretty=%b $TAG_COMMIT)
+          else
+            COMMIT_MSG=$(git log -1 --pretty=%s)
+            COMMIT_DESC=$(git log -1 --pretty=%b)
+          fi
+
+          echo "message_raw<<EOF" >> $GITHUB_OUTPUT
+          echo "$COMMIT_MSG" >> $GITHUB_OUTPUT
+          echo "EOF" >> $GITHUB_OUTPUT
+
+          echo "description_raw<<EOF" >> $GITHUB_OUTPUT
+          echo "$COMMIT_DESC" >> $GITHUB_OUTPUT
+          echo "EOF" >> $GITHUB_OUTPUT
+
+      - name: Download all artifacts
+        uses: actions/download-artifact@v4
+
+      - name: Prepare release files
+        run: |
+          # Verify both binaries exist
+          if [ ! -f "AltWave-windows-x86_64/AltWave.exe" ]; then
+            echo "❌ Release binary not found"
+            exit 1
+          fi
+
+          if [ ! -f "AltWave-windows-x86_64-debug/AltWave.exe" ]; then
+            echo "❌ Debug binary not found"
+            exit 1
+          fi
+
+          # Rename debug executable
+          mv AltWave-windows-x86_64-debug/AltWave.exe AltWave-windows-x86_64-debug/AltWave-debug.exe
+          echo "✅ Debug binary renamed to AltWave-debug.exe"
+
+          echo "Release binary:"
+          ls -lh AltWave-windows-x86_64/AltWave.exe
+          echo "Debug binary:"
+          ls -lh AltWave-windows-x86_64-debug/AltWave-debug.exe
+        shell: bash
+
+      - name: Create release package
+        run: |
+          mkdir -p release-package
+
+          # Copy release executable
+          cp AltWave-windows-x86_64/AltWave.exe release-package/
+          echo "✅ Copied release binary"
+
+          # Copy debug executable (required)
+          cp AltWave-windows-x86_64-debug/AltWave-debug.exe release-package/
+          echo "✅ Copied debug binary"
+
+          # Copy documentation and files
+          cp README.md release-package/
+          cp LICENSE release-package/
+          cp create_shortcut.bat release-package/
+
+          # Copy audio folder
+          cp -r audio release-package/
+
+          echo ""
+          echo "Release package contents:"
+          ls -lh release-package/
+          echo ""
+          echo "File sizes:"
+          du -h release-package/*.exe
+        shell: bash
+
+      - name: Create ZIP archive
+        id: create-zip
+        run: |
+          VERSION="${{ needs.check-version.outputs.version }}"
+          ZIP_NAME="altwave-v${VERSION}.zip"
+
+          cd release-package
+          zip -r "../${ZIP_NAME}" .
+          cd ..
+
+          echo "zip_name=${ZIP_NAME}" >> $GITHUB_OUTPUT
+          echo "✅ Created ${ZIP_NAME}"
+          ls -lh "${ZIP_NAME}"
+        shell: bash
+
+      - name: Prepare release notes
+        id: release-notes
+        run: |
+          cat > release-notes.md << 'EOF'
+          ${{ steps.commit-info.outputs.description_raw }}
+
+          ---
+
+          ## 📦 Package Contents
+
+          Download **altwave-v${{ needs.check-version.outputs.version }}.zip** which includes:
+
+          - **AltWave.exe** - Main executable (release build, optimized)
+          - **AltWave-debug.exe** - Debug executable (shows console, for troubleshooting)
+          - **README.md** - Full documentation
+          - **LICENSE** - MIT License
+          - **create_shortcut.bat** - Script to create Start Menu shortcut
+          - **audio/** - Audio files folder with example sound effects
+
+          ## 🚀 Quick Start
+
+          1. **Install VB-Audio Cable** - Download from [VB-Audio.com](https://vb-audio.com/Cable/)
+          2. Download and extract `altwave-v${{ needs.check-version.outputs.version }}.zip`
+          3. Run `AltWave.exe`
+          4. Press ALT+[key] to play sound effects (e.g., ALT+Q, ALT+W)
+          5. Press ALT+SHIFT+S to view all registered hotkeys
+          6. Press ALT+Esc to quit
+
+          ## 📁 Audio Files
+
+          The `audio/` folder contains example sound effects. Add your own `.wav` files using the naming format:
+          ```
+          {letter}.{audio_name}.wav
+          ```
+
+          Examples:
+          - `q.fireball.wav` → ALT+Q plays "Fireball"
+          - `w.freeze_spell.wav` → ALT+W plays "Freeze Spell"
+
+          ## ⚠️ Troubleshooting
+
+          **If app doesn't start:**
+          1. **Ensure VB-Audio Cable is installed** - This is required for the application to work
+          2. Check Windows Defender - it may block the executable
+          3. Right-click → Properties → Unblock
+          4. Try running as administrator
+          5. Use **AltWave-debug.exe** to see error messages in console
+
+          **Requirements:**
+          - Windows 10/11 (64-bit)
+          - **VB-Audio Cable** - Must be installed ([Download here](https://vb-audio.com/Cable/))
+          - No additional runtime needed
+
+          ## 🔗 Links
+
+          - [Full Documentation](README.md)
+          - [Report Issues](https://github.com/${{ github.repository }}/issues)
+          EOF
+
+          echo "notes<<EOF" >> $GITHUB_OUTPUT
+          cat release-notes.md >> $GITHUB_OUTPUT
+          echo "EOF" >> $GITHUB_OUTPUT
+        shell: bash
+
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@v1
+        with:
+          files: |
+            ${{ steps.create-zip.outputs.zip_name }}
+          tag_name: ${{ startsWith(github.ref, 'refs/tags/') && github.ref_name || format('v{0}', needs.check-version.outputs.version) }}
+          name: ${{ steps.commit-info.outputs.message_raw }}
+          body: ${{ steps.release-notes.outputs.notes }}
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
